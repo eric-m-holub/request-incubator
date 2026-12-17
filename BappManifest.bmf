@@ -1,12 +1,12 @@
-Uuid: aaa
+Uuid: f1b08883537344bfa1437e3ed5905fab
 ExtensionType: 1
-Name: Request Incubator
+Name: Request Incubator - Timed Request Scheduler
 RepoName: request-incubator
-ScreenVersion: 1.0
+ScreenVersion: 1.1
 SerialVersion: 2
 MinPlatformVersion: 0
-ProOnly: False
+ProOnly: True
 Author: Eric Holub
 ShortDescription: Repeatedly make HTTP requests until a failure condition is met
-EntryPoint: target/request-incubator-1.0.jar
+EntryPoint: target/request-incubator-1.1.jar
 BuildCommand: mvn clean package

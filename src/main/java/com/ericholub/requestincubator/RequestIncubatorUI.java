@@ -1,6 +1,7 @@
 package com.ericholub.requestincubator;
 
 import java.util.ArrayList;
+import java.util.List;
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.ComponentAdapter;
@@ -8,9 +9,6 @@ import java.awt.event.ComponentEvent;
 
 public class RequestIncubatorUI extends JPanel {
 
-    private static final Color HEADER_BACKGROUND = new Color(245, 245, 245);
-    private static final Color BORDER_COLOR = new Color(220, 220, 220);
-    private static final Color ROW_BORDER_COLOR = new Color(235, 235, 235);
     private static final Insets CELL_INSETS = new Insets(4, 8, 4, 8);
 
     /** Width assumed before a component has been laid out for the first time. */
@@ -37,7 +35,7 @@ public class RequestIncubatorUI extends JPanel {
 
     public final RequestIncubator mainIncubator;
 
-    private final ArrayList<RequestIncubatorRequest> incubatorRequests;
+    private final List<RequestIncubatorRequest> incubatorRequests;
     private final ScrollableRowsPanel rows;
     private final PanelTableHeader header;
     private final JScrollPane scrollPane;
@@ -169,6 +167,50 @@ public class RequestIncubatorUI extends JPanel {
         for (RequestIncubatorRequest request :
                 new ArrayList<>(incubatorRequests)) {
             request.deleteRequest();
+        }
+    }
+
+
+    // =========================
+    // Theme colors
+    // =========================
+
+    private static Color panelBackground() {
+        Color background = UIManager.getColor("Panel.background");
+        return background != null ? background : Color.WHITE;
+    }
+
+    /** Read from the look and feel each time, so it follows a theme switch. */
+    private static boolean isDarkTheme() {
+        Color c = panelBackground();
+        return 0.299 * c.getRed() + 0.587 * c.getGreen() + 0.114 * c.getBlue() < 128;
+    }
+
+    private static Color headerBackground() {
+        return isDarkTheme() ? new Color(43, 45, 48) : new Color(245, 245, 245);
+    }
+
+    private static Color headerBorderColor() {
+        return isDarkTheme() ? new Color(90, 93, 96) : new Color(220, 220, 220);
+    }
+
+    private static Color rowBorderColor() {
+        return isDarkTheme() ? new Color(78, 81, 84) : new Color(235, 235, 235);
+    }
+
+    /** Row background for "yellow", "red", "green", or the plain background for anything else. */
+    static Color rowBackground(String color) {
+        boolean dark = isDarkTheme();
+
+        switch (color) {
+            case "yellow":
+                return dark ? new Color(84, 72, 28) : new Color(255, 242, 178);
+            case "red":
+                return dark ? new Color(94, 44, 44) : new Color(255, 214, 214);
+            case "green":
+                return dark ? new Color(38, 78, 46) : new Color(213, 245, 213);
+            default:
+                return dark ? panelBackground() : Color.WHITE;
         }
     }
 
@@ -402,9 +444,6 @@ public class RequestIncubatorUI extends JPanel {
 
         public PanelTableHeader() {
             setLayout(new ProportionalColumnsLayout(WEIGHTS, CELL_INSETS));
-            setBackground(HEADER_BACKGROUND);
-            applyBorder(0);
-
             add(createHeaderCell("Call"));
             add(createHeaderCell("Frequency"));
             add(createHeaderCell("Failure Conditions"));
@@ -412,10 +451,18 @@ public class RequestIncubatorUI extends JPanel {
             add(createHeaderCell("Actions"));
         }
 
+        /** Also called by Swing when Burp's theme changes. */
+        @Override
+        public void updateUI() {
+            super.updateUI();
+            setBackground(headerBackground());
+            applyBorder(headerRightInset);
+        }
+
         /** Bottom line plus a right inset matching the rows' scrollbar. */
         void applyBorder(int rightInset) {
             setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createMatteBorder(0, 0, 1, 0, BORDER_COLOR),
+                BorderFactory.createMatteBorder(0, 0, 1, 0, headerBorderColor()),
                 BorderFactory.createEmptyBorder(0, 0, 0, rightInset)
             ));
         }
@@ -448,10 +495,6 @@ public class RequestIncubatorUI extends JPanel {
 
             setLayout(columns);
 
-            setBorder(BorderFactory.createMatteBorder(
-                0, 0, 1, 0, ROW_BORDER_COLOR
-            ));
-
             add(request.callCell);
             add(request.frequencyCell);
             add(request.optionsCell);
@@ -460,15 +503,21 @@ public class RequestIncubatorUI extends JPanel {
 
             setAlignmentX(Component.LEFT_ALIGNMENT);
 
-            // If latest request failed
-            if (request.statusCodeCheckFailed || request.textCheckFailed) {
-                request.updateRowColor("red");
-            } 
-            
-            // If latest request succeeded
-            else if (request.latestResponse != null) {
-                request.updateRowColor("green");
-            }        
+            request.restoreRowColor();
+        }
+
+        /** Also called by Swing when Burp's theme changes. */
+        @Override
+        public void updateUI() {
+            super.updateUI();
+            setBorder(BorderFactory.createMatteBorder(
+                0, 0, 1, 0, rowBorderColor()
+            ));
+
+            // Null while the superclass constructor is still running.
+            if (request != null) {
+                request.applyRowColor();
+            }
         }
 
         @Override

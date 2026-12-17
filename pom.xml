@@ -6,14 +6,14 @@
 
     <groupId>com.ericholub.requestincubator</groupId>
     <artifactId>request-incubator</artifactId>
-    <version>1.0</version>
+    <version>1.1</version>
     <packaging>jar</packaging>
 
     <dependencies>
         <dependency>
             <groupId>net.portswigger.burp.extensions</groupId>
             <artifactId>montoya-api</artifactId>
-            <version>LATEST</version>
+            <version>2026.7</version>
             <scope>provided</scope>
         </dependency>
     </dependencies>

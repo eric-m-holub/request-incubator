@@ -1,9 +1,9 @@
- <escape><!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Request Incubator</title>
+    <title>Request Incubator - Timed Request Scheduler</title>
     <style>
         body {
             font-family: Arial, Helvetica, sans-serif;
@@ -63,7 +63,7 @@
     </style>
 </head>
 <body>
-    <h1>Request Incubator</h1>
+    <h1>Request Incubator - Timed Request Scheduler</h1>
     <p class="tagline">Keep HTTP requests alive. Stop when something changes.</p>
 
     <p>
@@ -80,7 +80,7 @@
         <li><strong>Flexible scheduling:</strong> Send a request once after a delay
             or repeat it at a regular interval, measured in seconds, minutes, or hours.</li>
         <li><strong>Custom failure conditions:</strong> Stop on 3XX, 4XX, 5XX,
-            any status other than 200, or user-defined text in the response.</li>
+            any non-2XX status, or user-defined text in the response.</li>
         <li><strong>Dedicated interface:</strong> Configure and monitor requests
             from the Request Incubator tab.</li>
         <li><strong>Automated monitoring:</strong> Continue sending requests until
@@ -104,5 +104,5 @@
         <li><strong>State-change detection:</strong> Monitor an endpoint until its
             status code or response content changes.</li>
     </ul>
-
-    <h2>
+</body>
+</html>

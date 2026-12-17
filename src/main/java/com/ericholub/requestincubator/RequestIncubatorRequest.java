@@ -4,13 +4,10 @@ import javax.swing.*;
 import javax.swing.event.DocumentListener;
 import javax.swing.event.DocumentEvent;
 import javax.swing.text.AbstractDocument;
-import javax.swing.text.BadLocationException;
-import javax.swing.text.DefaultHighlighter;
-import javax.swing.text.Document;
-import javax.swing.text.Highlighter;
 
 import java.awt.*;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -20,13 +17,16 @@ import java.time.format.DateTimeFormatter;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.http.message.responses.HttpResponse;
 import burp.api.montoya.persistence.PersistedObject;
+import burp.api.montoya.ui.UserInterface;
+import burp.api.montoya.ui.editor.EditorOptions;
+import burp.api.montoya.ui.editor.HttpResponseEditor;
 
 
 public class RequestIncubatorRequest {
 
     HttpRequest request;
 
-    // Written by the scheduler thread, read on the EDT.
+    // The volatile fields below are changed on the EDT and read by the scheduler or saver thread.
     public volatile HttpResponse latestResponse = null;
 
     public RequestIncubatorUI ui = null;
@@ -35,32 +35,45 @@ public class RequestIncubatorRequest {
     String host = "";
     String method = "";
     String path = "";
-    String nickname = "";
+    volatile String nickname = "";
 
     // Frequency details
-    int frequencyTime = 1;
-    int frequencyTimeSec = 3600;
-    int requestCount = 0;
-    String frequencyMethod = "Once in";
-    String frequencyUnit = "Hour(s)";
+    volatile int frequencyTime = 1;
+    private long frequencyTimeSec = 3600;
+    private int requestCount = 0;
+    volatile String frequencyMethod = "Once in";
+    volatile String frequencyUnit = "Hour(s)";
+    private JTextField numberField;
 
     // Failure Condition details
-    public String errorCodeCondition = "Not 2XX";
-    public String errorTextCondition = "";
+    public volatile String errorCodeCondition = "Not 2XX";
+    public volatile String errorTextCondition = "";
 
     // Status details
     private JTextArea statusText;
+
+    // Outcome of the most recent call, saved so a reloaded row shows exactly what it showed before.
+    // Empty when there is nothing to show (never ran, or stopped by the user).
+    volatile String lastResult = "";
+    volatile boolean lastCallFailed = false;
+    volatile boolean runFinished = false;
 
     // Action details
     public volatile boolean isRunning = false;
     private JButton startStopButton;
     private JButton viewResponseButton;
+
+    /** Identifies the current run, so a late result from an earlier run can be recognized. */
+    private volatile int runId = 0;
+
+    // Which checks latestResponse failed
     public volatile boolean statusCodeCheckFailed = false;
     public volatile boolean textCheckFailed = false;
 
     // Identifier stuff
     public final int id;
     private ScheduledExecutorService scheduler;
+    final AtomicBoolean savePending = new AtomicBoolean(false);
 
     // UI stuff
     public JPanel callCell;
@@ -69,15 +82,16 @@ public class RequestIncubatorRequest {
     public JPanel actionsCell;
     public JPanel statusCell;
     public JPanel row;
+    private String rowColor = "";
 
 
-    private static final AtomicLong ID_GENERATOR = new AtomicLong(0);
+    private static final AtomicInteger ID_GENERATOR = new AtomicInteger(0);
 
     public RequestIncubatorRequest(HttpRequest request) {
         this.request = request;
         this.method = request.method();
         this.path = request.path();
-        this.id = (int) ID_GENERATOR.getAndIncrement();
+        this.id = ID_GENERATOR.getAndIncrement();
 
         if (request.hasHeader("Host")) {
             this.host = request.headerValue("Host");
@@ -90,9 +104,12 @@ public class RequestIncubatorRequest {
         this.actionsCell = this.createActionsCell();
     }
 
-    public RequestIncubatorRequest(PersistedObject persistedIncubatorRequest) {
-        
-        this.id = (int) ID_GENERATOR.getAndIncrement();
+    public RequestIncubatorRequest(int id, PersistedObject persistedIncubatorRequest) {
+
+        this.id = id;
+
+        // New requests must not reuse the id of a saved one.
+        ID_GENERATOR.accumulateAndGet(id + 1, Math::max);
 
         this.request = persistedIncubatorRequest.getHttpRequest("request");
 
@@ -110,11 +127,21 @@ public class RequestIncubatorRequest {
         }
 
         this.frequencyTime = persistedIncubatorRequest.getInteger("frequencyTime");
-        this.frequencyTimeSec = persistedIncubatorRequest.getInteger("frequencyTimeSec");
-        this.requestCount = persistedIncubatorRequest.getInteger("requestCount");
 
         this.statusCodeCheckFailed = persistedIncubatorRequest.getBoolean("statusCodeCheckFailed");
         this.textCheckFailed = persistedIncubatorRequest.getBoolean("textCheckFailed");
+
+        String savedResult = persistedIncubatorRequest.getString("lastResult");
+        if (savedResult != null) {
+            this.lastResult = savedResult;
+            this.lastCallFailed = Boolean.TRUE.equals(persistedIncubatorRequest.getBoolean("lastCallFailed"));
+            this.runFinished = Boolean.TRUE.equals(persistedIncubatorRequest.getBoolean("runFinished"));
+        } else if (this.latestResponse != null) {
+            // Saved by a version that did not store the outcome itself.
+            this.lastCallFailed = this.statusCodeCheckFailed || this.textCheckFailed;
+            this.lastResult = this.lastCallFailed ? "Call Failed" : "Call Succeeded";
+            this.runFinished = true;
+        }
 
         this.callCell = this.createCallCell();
         this.frequencyCell = this.createFrequencyCell();
@@ -134,7 +161,7 @@ public class RequestIncubatorRequest {
 
     @Override
     public int hashCode() {
-        return Long.hashCode(id);
+        return Integer.hashCode(id);
     }
 
     /** Must be called on the EDT. */
@@ -156,7 +183,16 @@ public class RequestIncubatorRequest {
     }
 
     public void deleteRequest() {
+        this.isRunning = false;
+        this.runId++;
         this.stopScheduler();
+    }
+
+    /** Saves this request shortly, after something worth keeping changed. */
+    private void scheduleSave() {
+        if (this.ui != null) {
+            this.ui.mainIncubator.scheduleSave(this);
+        }
     }
 
     /** Null-safe: the scheduler does not exist until the first Start. */
@@ -167,7 +203,10 @@ public class RequestIncubatorRequest {
         }
     }
 
+    /** Ends the current run; results still on their way are ignored from here on. */
     private void stopRequestTimer() {
+        this.isRunning = false;
+        this.runId++;
         this.stopScheduler();
         this.disableEnableElementsInJPanel(true);
         this.requestCount = 0;
@@ -255,6 +294,7 @@ public class RequestIncubatorRequest {
             new DocumentListener() {
                 private void update() {
                     RequestIncubatorRequest.this.nickname = nicknameField.getText();
+                    scheduleSave();
                 }
  
                 @Override
@@ -301,9 +341,10 @@ public class RequestIncubatorRequest {
         frequencyComboBox.addActionListener(e -> {
             this.frequencyMethod =
                 (String) frequencyComboBox.getSelectedItem();
+            this.scheduleSave();
         });
 
-        JTextField numberField = new JTextField(
+        numberField = new JTextField(
             String.valueOf(this.frequencyTime)
         );
 
@@ -324,8 +365,10 @@ public class RequestIncubatorRequest {
                         try {
                             RequestIncubatorRequest.this.frequencyTime = Integer.parseInt(text);
                         } catch (NumberFormatException ignored) {
-                            // Ignore values outside the integer range.
+                            // Too large for an int; Start shows the value actually used.
+                            RequestIncubatorRequest.this.frequencyTime = Integer.MAX_VALUE;
                         }
+                        scheduleSave();
                     }
                 }
 
@@ -357,6 +400,7 @@ public class RequestIncubatorRequest {
 
         timeComboBox.addActionListener(e -> {
             this.frequencyUnit = (String) timeComboBox.getSelectedItem();
+            this.scheduleSave();
         });
 
         // Let every control give up width in a narrow column instead of clipping.
@@ -419,6 +463,7 @@ public class RequestIncubatorRequest {
         failureCodeComboBox.addActionListener(e -> {
             this.errorCodeCondition =
                 (String) failureCodeComboBox.getSelectedItem();
+            this.scheduleSave();
         });
 
         failureCodeComboBox.setMinimumSize(
@@ -443,6 +488,7 @@ public class RequestIncubatorRequest {
             new DocumentListener() {
                 private void update() {
                     errorTextCondition = failureTextInput.getText();
+                    scheduleSave();
                 }
 
                 @Override
@@ -497,10 +543,9 @@ public class RequestIncubatorRequest {
 
         statusText = createWrappedText("Idle");
 
-        if (this.latestResponse != null) {
-            String resultText = (this.statusCodeCheckFailed || this.textCheckFailed ? "Call Failed" : "Call Succeeded")
-                    + " after " + this.frequencyTime + " " + this.frequencyUnit;
-            this.updateStatusText("Finished", false, resultText);
+        if (!this.lastResult.isEmpty()) {
+            // A run that was still going when the extension unloaded is not resumed.
+            this.updateStatusText(this.runFinished ? "Finished" : "Stopped", false, this.lastResult);
         }
 
         cell.add(statusText, cellConstraints());
@@ -521,11 +566,13 @@ public class RequestIncubatorRequest {
             if (!this.isRunning) {
                 startRequestTimer();
             } else {
-                this.isRunning = false;
+                this.stopRequestTimer();
+                this.lastResult = "";
+                this.lastCallFailed = false;
                 this.startStopButton.setText("Start");
                 this.updateStatusText("Stopped", false, "");
                 this.updateRowColor("");
-                this.stopRequestTimer();
+                this.scheduleSave();
             }
         });
 
@@ -543,8 +590,9 @@ public class RequestIncubatorRequest {
         JButton deleteButton = new JButton("Delete");
 
         deleteButton.addActionListener(e -> {
-            this.ui.removeIncubatorRequest(this);
             this.deleteRequest();
+            this.ui.removeIncubatorRequest(this);
+            this.ui.mainIncubator.deleteSavedRequest(this);
         });
 
         JButton[] buttons = {
@@ -570,9 +618,15 @@ public class RequestIncubatorRequest {
     /** Runs on the EDT (from the Start button). */
     private void startRequestTimer() {
         // Interval of zero is rejected by the executor, so clamp to at least 1.
-        int amount = Math.max(1, this.frequencyTime);
+        // long, because an int overflows below once multiplied.
+        long amount = Math.max(1, this.frequencyTime);
 
-        // Widen to long before multiplying to avoid int overflow.
+        // Show the value actually used if the field is empty, zero or too large.
+        String amountText = String.valueOf(amount);
+        if (!amountText.equals(this.numberField.getText())) {
+            this.numberField.setText(amountText);
+        }
+
         switch (this.frequencyUnit) {
             case "Minute(s)":
                 this.frequencyTimeSec = amount * 60;
@@ -588,16 +642,21 @@ public class RequestIncubatorRequest {
 
         this.isRunning = true;
         this.requestCount = 0;
+        this.lastResult = "";
+        this.lastCallFailed = false;
+        this.runFinished = false;
+        final int run = ++this.runId;
         this.disableEnableElementsInJPanel(false);
         this.startStopButton.setText("Stop");
         this.updateRowColor("yellow");
         this.updateStatusText("Running", true, "");
+        this.scheduleSave();
 
         // Make sure an old executor can never linger.
         this.stopScheduler();
         this.scheduler = Executors.newSingleThreadScheduledExecutor();
 
-        Runnable task = this::fireTimer;
+        Runnable task = () -> this.fireTimer(run);
 
         if (this.frequencyMethod.equals("Once in")) {
             scheduler.schedule(
@@ -615,261 +674,180 @@ public class RequestIncubatorRequest {
         }
     }
 
-    /** Runs on the scheduler thread. Never touches Swing directly. */
-    private void fireTimer() {
-        boolean callFailed;
-        String errorMessage = null;
+    /** Runs on the scheduler thread. Never touches Swing or this object's state directly. */
+    private void fireTimer(int run) {
+        HttpResponse response = null;
+        boolean statusFailed = false;
+        boolean textFailed = false;
+        String error = null;
 
         try {
-            HttpResponse response = this.ui.mainIncubator.makeHTTPRequest(this.request);
+            response = this.ui.mainIncubator.makeHTTPRequest(this.request);
 
             if (response == null) {
                 // No response at all (network error, timeout, ...) counts as a failure.
-                this.statusCodeCheckFailed = false;
-                this.textCheckFailed = false;
-                callFailed = true;
-                errorMessage = "No response";
+                error = "No response";
             } else {
-                this.latestResponse = response;
-                callFailed = checkIfCallFailed(response);
-                SwingUtilities.invokeLater(() -> this.viewResponseButton.setEnabled(true));
+                statusFailed = this.failsStatusCodeCheck(response);
+                textFailed = this.failsTextCheck(response);
             }
         } catch (Exception ex) {
-            // An uncaught exception would silently cancel a repeating schedule.
-            this.statusCodeCheckFailed = false;
-            this.textCheckFailed = false;
-            callFailed = true;
-            errorMessage = ex.getClass().getSimpleName()
-                + (ex.getMessage() == null ? "" : ": " + ex.getMessage());
-        }
-
-        final boolean failed = callFailed;
-        final String error = errorMessage;
-        final boolean once = this.frequencyMethod.equals("Once in");
-
-        SwingUtilities.invokeLater(() -> {
-            // The user pressed Stop (or deleted the row) while the call was in flight.
-            if (!this.isRunning) {
+            // Stopping a run interrupts its call; that isn't an error worth reporting.
+            if (run != this.runId) {
                 return;
             }
 
-            String reason = error == null ? "" : " (" + error + ")";
+            // An uncaught exception would silently cancel a repeating schedule.
+            this.ui.mainIncubator.logToError(ex);
+            error = ex.getClass().getSimpleName()
+                + (ex.getMessage() == null ? "" : ": " + ex.getMessage());
+        }
 
-            if (once) {
-                this.isRunning = false;
-                this.startStopButton.setText("Start");
+        final HttpResponse finalResponse = response;
+        final boolean finalStatusFailed = statusFailed;
+        final boolean finalTextFailed = textFailed;
+        final String finalError = error;
 
-                String resultText = (failed ? "Call Failed" : "Call Succeeded")
-                    + " after " + this.frequencyTime + " " + this.frequencyUnit
-                    + reason;
-
-                this.updateStatusText("Finished", false, resultText);
-                this.updateRowColor(failed ? "red" : "green");
-                this.stopRequestTimer(); // also shuts the executor down
+        SwingUtilities.invokeLater(() -> {
+            try {
+                this.handleResult(run, finalResponse, finalStatusFailed, finalTextFailed, finalError);
+            } catch (Exception ex) {
+                this.ui.mainIncubator.logToError(ex);
             }
-
-            else if (failed) {
-                this.isRunning = false;
-                this.requestCount++;
-                this.startStopButton.setText("Start");
-
-                String resultText = "Call Failed after "
-                    + ((long) this.frequencyTime * this.requestCount)
-                    + " " + this.frequencyUnit + reason;
-
-                this.updateStatusText("Finished", false, resultText);
-                this.updateRowColor("red");
-                this.stopRequestTimer();
-            }
-
-            else {
-                this.requestCount++;
-
-                String resultText = "Call Succeeded after "
-                    + ((long) this.frequencyTime * this.requestCount)
-                    + " " + this.frequencyUnit;
-
-                this.updateStatusText("Running...", true, resultText);
-                this.updateRowColor("green");
-            }
-
-            this.ui.reloadUI();
         });
     }
 
-    private boolean checkIfCallFailed(HttpResponse response) {
+    /** Runs on the EDT. */
+    private void handleResult(int run, HttpResponse response, boolean statusFailed,
+                              boolean textFailed, String error) {
+        // The user pressed Stop (and maybe Start again) or deleted the row while the call was in flight.
+        if (run != this.runId) {
+            return;
+        }
+
+        boolean failed = statusFailed || textFailed || error != null;
+        boolean finished = failed || this.frequencyMethod.equals("Once in");
+
+        if (response != null) {
+            this.latestResponse = response;
+            this.statusCodeCheckFailed = statusFailed;
+            this.textCheckFailed = textFailed;
+            this.viewResponseButton.setEnabled(true);
+        }
+
+        this.requestCount++;
+        this.lastCallFailed = failed;
+        this.lastResult = (failed ? "Call Failed" : "Call Succeeded")
+            + " after " + ((long) this.frequencyTime * this.requestCount)
+            + " " + this.frequencyUnit
+            + (error == null ? "" : " (" + error + ")");
+
+        if (finished) {
+            this.runFinished = true;
+            this.stopRequestTimer(); // also shuts the executor down
+            this.startStopButton.setText("Start");
+            this.updateStatusText("Finished", false, this.lastResult);
+
+            // Successful repeats are not saved one by one: that would write
+            // the whole response to the project file at every interval.
+            this.scheduleSave();
+        } else {
+            this.updateStatusText("Running...", true, this.lastResult);
+        }
+
+        this.updateRowColor(failed ? "red" : "green");
+    }
+
+    private boolean failsStatusCodeCheck(HttpResponse response) {
         int code = response.statusCode();
-        boolean statusFailed = false;
-        boolean textFailed = false;
 
         switch (this.errorCodeCondition) {
             case "3XX":
-                statusFailed = code >= 300 && code < 400;
-                break;
+                return code >= 300 && code < 400;
             case "4XX":
-                statusFailed = code >= 400 && code < 500;
-                break;
+                return code >= 400 && code < 500;
             case "5XX":
-                statusFailed = code >= 500 && code < 600;
-                break;
+                return code >= 500 && code < 600;
             case "Not 2XX":
-                statusFailed = code < 200 || code > 299;
-                break;
+                return code < 200 || code > 299;
             default:
                 // "Ignore": status code never fails the call.
+                return false;
         }
+    }
 
+    /** Looks for the text anywhere in the response: status line, headers or body. */
+    private boolean failsTextCheck(HttpResponse response) {
         String textCondition = this.errorTextCondition;
-        if (textCondition != null && !textCondition.isEmpty()) {
-            textFailed = response.toString().contains(textCondition);
-        }
 
-        // Always assigned, so results from a previous run can't leak into this one.
-        this.statusCodeCheckFailed = statusFailed;
-        this.textCheckFailed = textFailed;
-
-        return statusFailed || textFailed;
+        return textCondition != null
+            && !textCondition.isEmpty()
+            && response.toString().contains(textCondition);
     }
 
-    private String latestResponseToString(HttpResponse response) {
-        StringBuilder sb = new StringBuilder();
-
-        // Status line
-        sb.append(response.httpVersion())
-        .append(" ")
-        .append(response.statusCode())
-        .append("\r\n");
-
-        // Headers
-        response.headers().forEach(header ->
-            sb.append(header.name())
-            .append(": ")
-            .append(header.value())
-            .append("\r\n")
-        );
-
-        sb.append("\r\n");
-
-        // Body (preserve raw bytes properly)
-        byte[] bodyBytes = response.body().getBytes();
-        sb.append(new String(bodyBytes, java.nio.charset.StandardCharsets.ISO_8859_1));
-
-        return sb.toString();
-    }
-
-
+    /** Shows the response in Burp's own viewer. */
     private void showResponseDialog(Component parent, HttpResponse response) {
         if (response == null) {
             return;
         }
 
-        String rawResponse = latestResponseToString(response);
-        Window owner = SwingUtilities.getWindowAncestor(parent);
+        UserInterface burpUi = this.ui.mainIncubator.api.userInterface();
 
-        JDialog dialog = new JDialog(owner, "HTTP Response", Dialog.ModalityType.MODELESS);
+        HttpResponseEditor editor = burpUi.createHttpResponseEditor(EditorOptions.READ_ONLY);
+        editor.setResponse(response);
+
+        JDialog dialog = new JDialog(
+            burpUi.swingUtils().suiteFrame(),
+            "HTTP Response",
+            Dialog.ModalityType.MODELESS
+        );
         dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
 
-        JTextPane textPane = new JTextPane();
-        textPane.setText(rawResponse);
-        textPane.setEditable(false);
-        textPane.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        // Burp's viewer has no API for highlighting a status code, so say it above the response.
+        if (this.statusCodeCheckFailed) {
+            JLabel reason = new JLabel("Failed on status code " + response.statusCode());
+            reason.setFont(reason.getFont().deriveFont(Font.BOLD));
+            reason.setOpaque(true);
+            reason.setBackground(RequestIncubatorUI.rowBackground("red"));
+            reason.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
+            dialog.add(reason, BorderLayout.NORTH);
+        }
 
-        JScrollPane scrollPane = new JScrollPane(textPane);
-        scrollPane.setPreferredSize(new Dimension(1200, 800));
+        // Matched text is highlighted through the viewer's search bar.
+        if (this.textCheckFailed) {
+            editor.setSearchExpression(this.errorTextCondition);
+        }
 
-        dialog.getContentPane().add(scrollPane, BorderLayout.CENTER);
+        Component editorComponent = editor.uiComponent();
+        editorComponent.setPreferredSize(new Dimension(1200, 800));
+        dialog.add(editorComponent, BorderLayout.CENTER);
 
         dialog.pack();
         dialog.setLocationRelativeTo(parent);
         dialog.setVisible(true);
-
-        if (this.textCheckFailed) {
-            highlightPattern(textPane, this.errorTextCondition);
-        }
-
-        if (this.statusCodeCheckFailed) {
-            highlightStatusCode(textPane);
-        }
-    }
-
-    private void highlightPattern(JTextPane textPane, String pattern) {
-        if (pattern == null || pattern.isEmpty()) return;
-
-        Highlighter highlighter = textPane.getHighlighter();
-        DefaultHighlighter.DefaultHighlightPainter painter = new DefaultHighlighter.DefaultHighlightPainter(new Color(255, 255, 180));
-
-        Document doc = textPane.getDocument();
-        String text;
-        try {
-            text = doc.getText(0, doc.getLength());
-        } catch (BadLocationException e) {
-            e.printStackTrace();
-            return;
-        }
-
-        int index = text.indexOf(pattern);
-
-        while (index > -1) {
-            try {
-                highlighter.addHighlight(index, index + pattern.length(), painter);
-            } catch (BadLocationException e) {
-                e.printStackTrace();
-            }
-            index = text.indexOf(pattern, index + pattern.length());
-        }
-    }
-
-    private void highlightStatusCode(JTextPane textPane) {
-        Highlighter highlighter = textPane.getHighlighter();
-        DefaultHighlighter.DefaultHighlightPainter painter = new DefaultHighlighter.DefaultHighlightPainter(new Color(255, 255, 180));
-
-        try {
-            // Use the document text so offsets match what the highlighter uses.
-            Document doc = textPane.getDocument();
-            String text = doc.getText(0, doc.getLength());
-            int lineEnd = text.indexOf('\n');
-
-            String firstLine = lineEnd == -1
-                    ? text
-                    : text.substring(0, lineEnd);
-
-            String[] words = firstLine.split("\\s+");
-
-            if (words.length < 2) {
-                return;
-            }
-
-            // Status code is the second word, after "HTTP/x.y".
-            int start = firstLine.indexOf(words[1], words[0].length());
-            int end = start + words[1].length();
-
-            highlighter.addHighlight(start, end, painter);
-
-        } catch (BadLocationException e) {
-            e.printStackTrace();
-        }
     }
 
     public void updateRowColor(String color) {
+        this.rowColor = color;
+
         if (this.row == null) {
             return;
         }
 
-        switch(color) {
-            case "yellow":
-                this.row.setBackground(new Color(255, 242, 178));
-                break;
-            case "red":
-                this.row.setBackground(new Color(255, 214, 214));
-                break;
-            case "green":
-                this.row.setBackground(new Color(213, 245, 213));
-                break;
-            default:
-                this.row.setBackground(new Color(255, 255, 255));
-        }
-
+        this.applyRowColor();
         this.ui.reloadUI();
+    }
+
+    /** Colors the row for its current state in the current theme. */
+    void applyRowColor() {
+        if (this.row != null) {
+            this.row.setBackground(RequestIncubatorUI.rowBackground(this.rowColor));
+        }
+    }
+
+    /** Colors a newly created row according to the saved outcome. */
+    void restoreRowColor() {
+        this.updateRowColor(this.lastResult.isEmpty() ? "" : this.lastCallFailed ? "red" : "green");
     }
 
     private String nextActivationTime() {
@@ -883,4 +861,3 @@ public class RequestIncubatorRequest {
     }
 
 }
-
